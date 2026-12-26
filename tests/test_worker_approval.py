@@ -6,6 +6,7 @@ they use the options and callback really installed on each worker session.
 """
 import asyncio
 import re
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -141,6 +142,13 @@ class WorkerApprovalTest(unittest.IsolatedAsyncioTestCase):
                 if len(found) > nth:
                     return re.search(r"Request ID: ([a-f0-9]{8})", found[nth]).group(1)
                 await asyncio.sleep(0.005)
+
+    def worker(self, marker):
+        return asyncio.create_task(workers._execute_worker(
+            Subtask(id=marker, description=marker, profile="general"),
+            approval_manager=self.manager, molly=self.molly, chat_jid=CHAT,
+            request_state=self.state,
+        ))
 
     def reply(self, text, chat=CHAT):
         self.assertTrue(self.manager.try_resolve(text, chat))
@@ -286,6 +294,69 @@ class WorkerApprovalTest(unittest.IsolatedAsyncioTestCase):
             self.reply("YES")
             response, _session = await task
         self.assertEqual(response, "fallback")
+
+    async def test_processing_without_a_reply_wait_counts_against_the_deadline(self):
+        def slow_log(*_args, **_kwargs):
+            time.sleep(0.16)
+
+        cases = {
+            "AUTO": (MESSAGES, {"operation": "read"}),
+            "BLOCKED": ("mcp__gmail__gmail_delete", {"message_id": "1"}),
+            "CONFIRM, no destination": (MESSAGES, SEND_BOB),
+        }
+        self.molly.wa = None
+        for label, call in cases.items():
+            with self.subTest(label), patch("agent._log_tool", slow_log), \
+                    patch("config.WORKER_TIMEOUT_DEFAULT", 0.1):
+                workers._circuit_states.clear()
+                _FakeSDKClient.scripts = {"W1": _uses(call)}
+                result = await self.worker("W1")
+                self.assertFalse(result.success)
+                self.assertIn("Timed out", result.error)
+
+    async def test_deadline_spent_on_sending_the_prompt_fires_without_a_reply(self):
+        send = self.molly.wa.send_message
+
+        def slow_send(jid, text):
+            time.sleep(0.16)
+            return send(jid, text)
+
+        _FakeSDKClient.scripts = {"W1": _uses((MESSAGES, SEND_BOB))}
+        with patch.object(self.molly.wa, "send_message", slow_send), \
+                patch("config.WORKER_TIMEOUT_DEFAULT", 0.1), patch("config.APPROVAL_TIMEOUT", 2):
+            result = await asyncio.wait_for(self.worker("W1"), timeout=1)
+        self.assertIn("Timed out", result.error)
+        self.assertEqual(self.executed, [])
+        self.assert_nothing_pending()
+
+    async def test_raising_transport_denies_and_leaves_sibling_prompt_valid(self):
+        send = self.molly.wa.send_message
+
+        def offline_for_bob(jid, text):
+            if "hi bob" in text:
+                raise OSError("offline")
+            return send(jid, text)
+
+        _FakeSDKClient.scripts = {
+            "W1": _uses((MESSAGES, SEND_BOB)),
+            "W2": _uses((MESSAGES, SEND_ALICE)),
+        }
+        with patch.object(self.molly.wa, "send_message", offline_for_bob):
+            sibling = self.worker("W2")
+            alice = await self.prompt_id("hi alice")
+            denied = await self.worker("W1")
+
+        self.assertTrue(denied.success, denied.error)  # a denial, not an error
+        self.assertEqual(self.executed, [])
+        self.assertEqual([p.request_id for p in self.manager.get_all_pending()], [alice])
+        self.assertEqual(self.manager._pending_by_request_chat, self.manager._pending_by_response_chat)
+        self.assertEqual([len(ids) for ids in self.manager._pending_by_request_chat.values()], [1])
+        self.assertEqual(list(self.state.inflight_tool_approvals), [alice])
+
+        self.reply("YES")  # unambiguous: no stale prompt
+        self.assertTrue((await sibling).success)
+        self.assertEqual(self.executed, [(MESSAGES, SEND_ALICE)])
+        self.assert_nothing_pending()
 
     async def test_cancelled_worker_cleans_only_its_own_prompt(self):
         _FakeSDKClient.scripts = {

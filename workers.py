@@ -345,7 +345,8 @@ class _ExecutionBudget:
         deadline = self._timeout.when()
         if deadline is not None:
             self._remaining = deadline - asyncio.get_running_loop().time()
-            self._reschedule(None)
+            if self._remaining > 0:  # else already overdue: let it fire
+                self._reschedule(None)
         self._pauses += 1
         try:
             yield
@@ -403,13 +404,13 @@ async def _execute_worker(
         molly=molly,
         chat_jid=chat_jid,
         request_state=request_state,
+        reply_wait=budget.paused,
     )
 
     async def can_use_tool(tool_name: str, tool_input: dict, tool_context):
         approved = False
         try:
-            with budget.paused():
-                result = await check_tool(tool_name, tool_input, tool_context)
+            result = await check_tool(tool_name, tool_input, tool_context)
             approved = isinstance(result, PermissionResultAllow)
             return result
         finally:

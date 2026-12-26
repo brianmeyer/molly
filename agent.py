@@ -3,7 +3,7 @@ import importlib
 import json
 import logging
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -200,12 +200,16 @@ def make_tool_checker(
     molly=None,
     chat_jid: str = "",
     request_state: RequestApprovalState | None = None,
+    reply_wait=nullcontext,
 ):
     """Create a can_use_tool callback for code-enforced action tiers.
 
     AUTO    → PermissionResultAllow (immediate)
     CONFIRM → WhatsApp approval flow → Allow/Deny (or deny if no approval_manager)
     BLOCKED → PermissionResultDeny (immediate)
+
+    reply_wait is a context manager factory entered only while waiting for
+    Brian's reply (workers stop their execution clock with it).
 
     Within one handle_message request, CONFIRM-tier decisions are cached and
     coalesced to avoid repeated prompts.
@@ -270,6 +274,7 @@ def make_tool_checker(
         result = await approval_manager.request_tool_approval(
             tool_name, tool_input, chat_jid, molly,
             request_state=request_state,
+            reply_wait=reply_wait,
         )
 
         if result is True:

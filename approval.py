@@ -5,6 +5,8 @@ import os
 import re
 import shlex
 import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -536,6 +538,7 @@ class ApprovalManager:
         allow_edit: bool = True,
         allow_approve_all: bool = False,
         timeout_s: float | None = None,
+        reply_wait: Callable[[], AbstractContextManager] = nullcontext,
     ) -> tuple[bool, Any]:
         response_chat_jid = self._resolve_response_chat_jid(chat_jid, molly)
         loop = asyncio.get_running_loop()
@@ -556,25 +559,30 @@ class ApprovalManager:
         )
         self._register_pending(approval)
 
-        sent_chat_jid = self._send_approval_message(
-            molly,
-            request_chat_jid=chat_jid,
-            preferred_chat_jid=response_chat_jid,
-            text=description,
-        )
-        if not sent_chat_jid:
-            self._remove_pending(approval)
-            if not future.done():
-                future.set_result(False)
-            return False, False
-
-        if sent_chat_jid != approval.response_chat_jid:
-            self._discard_pending_index(self._pending_by_response_chat, approval.response_chat_jid, approval.id)
-            approval.response_chat_jid = sent_chat_jid
-            self._add_pending_index(self._pending_by_response_chat, sent_chat_jid, approval.id)
-
         try:
-            result = await asyncio.wait_for(future, timeout=timeout_s if timeout_s is not None else config.APPROVAL_TIMEOUT)
+            try:
+                sent_chat_jid = self._send_approval_message(
+                    molly,
+                    request_chat_jid=chat_jid,
+                    preferred_chat_jid=response_chat_jid,
+                    text=description,
+                )
+            except Exception:
+                log.error("Approval message delivery raised (request_chat=%s)", chat_jid, exc_info=True)
+                sent_chat_jid = None
+            if not sent_chat_jid:
+                self._remove_pending(approval)
+                if not future.done():
+                    future.set_result(False)
+                return False, False
+
+            if sent_chat_jid != approval.response_chat_jid:
+                self._discard_pending_index(self._pending_by_response_chat, approval.response_chat_jid, approval.id)
+                approval.response_chat_jid = sent_chat_jid
+                self._add_pending_index(self._pending_by_response_chat, sent_chat_jid, approval.id)
+
+            with reply_wait():
+                result = await asyncio.wait_for(future, timeout=timeout_s if timeout_s is not None else config.APPROVAL_TIMEOUT)
             return True, result
         except asyncio.TimeoutError:
             log.warning("Approval wait timed out for action_id=%s category=%s", approval.id, category)
@@ -593,7 +601,9 @@ class ApprovalManager:
         chat_jid: str,
         molly,
         request_state: RequestApprovalState | None = None,
+        reply_wait: Callable[[], AbstractContextManager] = nullcontext,
     ) -> bool | str:
+        """Ask on WhatsApp; *reply_wait* is entered only while waiting for the reply."""
         if request_state is not None:
             request_state.tool_asks += 1
 
@@ -631,6 +641,7 @@ class ApprovalManager:
                 required_keyword="",
                 allow_edit=True,
                 allow_approve_all=True,
+                reply_wait=reply_wait,
             )
         finally:
             if request_state is not None:
