@@ -313,6 +313,7 @@ class WorkerApprovalTest(unittest.IsolatedAsyncioTestCase):
                 result = await self.worker("W1")
                 self.assertFalse(result.success)
                 self.assertIn("Timed out", result.error)
+                self.assertEqual(self.executed, [])
 
     async def test_deadline_spent_on_sending_the_prompt_fires_without_a_reply(self):
         send = self.molly.wa.send_message
@@ -328,6 +329,44 @@ class WorkerApprovalTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Timed out", result.error)
         self.assertEqual(self.executed, [])
         self.assert_nothing_pending()
+
+    async def test_approval_reaching_an_expired_worker_never_allows(self):
+        send, log_tool = self.molly.wa.send_message, agent._log_tool
+        loop = asyncio.get_running_loop()
+
+        def reply_during_slow_send(jid, text):
+            time.sleep(0.1)
+            self.reply("YES")
+            return send(jid, text)
+
+        def reply_queued_by_slow_send(jid, text):
+            time.sleep(0.1)
+            loop.call_soon(self.reply, "YES")
+            return send(jid, text)
+
+        def reply_in_time(jid, text):
+            loop.call_soon(self.reply, "YES")
+            return send(jid, text)
+
+        def slow_log(*args, **kwargs):
+            time.sleep(0.1)
+            return log_tool(*args, **kwargs)
+
+        for label, send_message, log in (
+            ("reply during slow send", reply_during_slow_send, log_tool),
+            ("reply queued by slow send", reply_queued_by_slow_send, log_tool),
+            ("expired after a timely reply", reply_in_time, slow_log),
+        ):
+            with self.subTest(label), patch.object(self.molly.wa, "send_message", send_message), \
+                    patch("agent._log_tool", log), patch("config.WORKER_TIMEOUT_DEFAULT", 0.05):
+                self.executed.clear()
+                self.state.worker_denied_tools.clear()
+                _FakeSDKClient.scripts = {"W1": _uses((MESSAGES, SEND_BOB))}
+                result = await self.worker("W1")
+                self.assertIn("Timed out", result.error)
+                self.assertEqual(self.executed, [])
+                self.assertEqual(self.state.worker_denied_tools, {MESSAGES})
+                self.assert_nothing_pending()
 
     async def test_raising_transport_denies_and_leaves_sibling_prompt_valid(self):
         send = self.molly.wa.send_message

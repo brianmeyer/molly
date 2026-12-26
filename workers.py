@@ -27,6 +27,7 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     AssistantMessage,
     PermissionResultAllow,
+    PermissionResultDeny,
     ResultMessage,
     TextBlock,
 )
@@ -339,6 +340,13 @@ class _ExecutionBudget:
         with suppress(RuntimeError):  # the worker is already over
             self._timeout.reschedule(when)
 
+    def spent(self) -> bool:
+        """True once the deadline has passed, even if its timer has yet to fire."""
+        deadline = self._timeout.when()  # None while paused
+        return self._timeout.expired() or (
+            deadline is not None and deadline <= asyncio.get_running_loop().time()
+        )
+
     @contextmanager
     def paused(self):
         """Stop the clock; overlapping pauses count as one."""
@@ -411,6 +419,10 @@ async def _execute_worker(
         approved = False
         try:
             result = await check_tool(tool_name, tool_input, tool_context)
+            # Last step before returning, with no await in between: a worker
+            # that is out of time must not start an action, however it was allowed.
+            if isinstance(result, PermissionResultAllow) and budget.spent():
+                result = PermissionResultDeny(message="This worker ran out of time.")
             approved = isinstance(result, PermissionResultAllow)
             return result
         finally:
