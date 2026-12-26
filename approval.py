@@ -311,6 +311,9 @@ class RequestApprovalState:
     approved_all_confirm: bool = False
     approved_tools: set[str] = field(default_factory=set)
     denied_tools: set[str] = field(default_factory=set)
+    # Tools a worker asked for and did not get approved this turn. ALL does not
+    # cover them, and they survive reset_for_retry() so the serial fallback asks.
+    worker_denied_tools: set[str] = field(default_factory=set)
     inflight_tool_approvals: dict[str, asyncio.Future] = field(default_factory=dict)
     tool_asks: int = 0
     prompts_sent: int = 0
@@ -579,6 +582,9 @@ class ApprovalManager:
             if not future.done():
                 future.set_result(False)
             return True, False
+        finally:
+            # Also covers cancellation of the waiting tool call.
+            self._remove_pending(approval)
 
     async def request_tool_approval(
         self,
@@ -591,7 +597,11 @@ class ApprovalManager:
         if request_state is not None:
             request_state.tool_asks += 1
 
-        if request_state is not None and request_state.approved_all_confirm:
+        if (
+            request_state is not None
+            and request_state.approved_all_confirm
+            and tool_name not in request_state.worker_denied_tools
+        ):
             request_state.auto_approved += 1
             return True
 
@@ -611,21 +621,23 @@ class ApprovalManager:
             description = f"{description}\n\nOrigin chat: {chat_jid}"
 
         t0 = asyncio.get_event_loop().time()
-        delivered, result = await self._request_impl(
-            category=tool_name,
-            description=description,
-            chat_jid=chat_jid,
-            molly=molly,
-            request_id=approval_request_id,
-            required_keyword="",
-            allow_edit=True,
-            allow_approve_all=True,
-        )
+        try:
+            delivered, result = await self._request_impl(
+                category=tool_name,
+                description=description,
+                chat_jid=chat_jid,
+                molly=molly,
+                request_id=approval_request_id,
+                required_keyword="",
+                allow_edit=True,
+                allow_approve_all=True,
+            )
+        finally:
+            if request_state is not None:
+                request_state.inflight_tool_approvals.pop(approval_request_id, None)
 
-        if request_state is not None:
-            request_state.inflight_tool_approvals.pop(approval_request_id, None)
-            if delivered:
-                request_state.prompts_sent += 1
+        if request_state is not None and delivered:
+            request_state.prompts_sent += 1
 
         elapsed = asyncio.get_event_loop().time() - t0
         if isinstance(result, tuple):

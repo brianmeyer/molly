@@ -946,7 +946,14 @@ async def handle_message(
             # "direct" messages (greetings, chitchat) fall through to serial
             # Opus which has memory, conversation history, and full context.
             if triage.classification in ("simple", "complex") and triage.subtasks:
-                response_text = await run_workers(triage, original_message=user_message)
+                response_text = await run_workers(
+                    triage,
+                    original_message=user_message,
+                    approval_manager=approval_manager,
+                    molly=molly_instance,
+                    chat_jid=chat_id,
+                    request_state=request_state,
+                )
                 if response_text:
                     orchestrator_handled = True
                     query_succeeded = True
