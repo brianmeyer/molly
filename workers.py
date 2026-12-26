@@ -8,7 +8,8 @@ Key design:
   - Config-driven profiles (WORKER_PROFILES) — model + tool list per domain
   - Semaphore(MAX_CONCURRENT_WORKERS) limits parallel SDK sessions
   - Circuit breaker: 3 consecutive failures → skip profile for 5 minutes
-  - Per-worker timeout (default 30s, research 60s)
+  - Per-worker timeout (default 45s, research 60s); approval waits don't count
+  - Tool calls go through the main agent's approval check (make_tool_checker)
   - Result aggregator combines outputs into single coherent response
 """
 from __future__ import annotations
@@ -17,13 +18,16 @@ import asyncio
 import importlib
 import logging
 import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from claude_agent_sdk import (
     ClaudeSDKClient,
     ClaudeAgentOptions,
     AssistantMessage,
+    PermissionResultAllow,
+    PermissionResultDeny,
     ResultMessage,
     TextBlock,
 )
@@ -32,6 +36,9 @@ import threading
 
 import config
 from orchestrator import Subtask, TriageResult
+
+if TYPE_CHECKING:
+    from approval import RequestApprovalState
 
 log = logging.getLogger(__name__)
 
@@ -267,8 +274,13 @@ def _load_mcp_servers_for_profile(profile_name: str) -> dict[str, object]:
 def _get_allowed_tools(profile_name: str) -> list[str]:
     """Get AUTO-tier tool names for a worker profile's MCP servers."""
     from agent import _MCP_SERVER_TOOL_NAMES
+    from approval import get_action_tier
 
-    auto_tools = set(config.ACTION_TIERS.get("AUTO", set()))
+    # SDK allow rules run before can_use_tool, so leave out tools whose tier
+    # depends on the operation (e.g. apple-mcp "messages": read vs. send).
+    auto_tools = {
+        t for t in config.ACTION_TIERS.get("AUTO", set()) if get_action_tier(t) == "AUTO"
+    }
     disabled_tools = set(getattr(config, "DISABLED_TOOL_NAMES", set()))
     profile = WORKER_PROFILES.get(profile_name, WORKER_PROFILES["general"])
     server_names = profile.get("mcp_servers", [])
@@ -306,15 +318,68 @@ def _get_semaphore() -> asyncio.Semaphore:
         return _worker_semaphores[loop_id]
 
 
+class _ExecutionBudget:
+    """Like asyncio.timeout(), but the clock stands still inside paused()."""
+
+    def __init__(self, seconds: float) -> None:
+        self._remaining = seconds
+        self._timeout = asyncio.timeout(None)
+        self._pauses = 0
+
+    async def __aenter__(self) -> None:
+        await self._timeout.__aenter__()
+        self._start_clock()
+
+    async def __aexit__(self, *exc_info) -> bool | None:
+        return await self._timeout.__aexit__(*exc_info)
+
+    def _start_clock(self) -> None:
+        self._reschedule(asyncio.get_running_loop().time() + self._remaining)
+
+    def _reschedule(self, when: float | None) -> None:
+        with suppress(RuntimeError):  # the worker is already over
+            self._timeout.reschedule(when)
+
+    def spent(self) -> bool:
+        """True once the deadline has passed, even if its timer has yet to fire."""
+        deadline = self._timeout.when()  # None while paused
+        return self._timeout.expired() or (
+            deadline is not None and deadline <= asyncio.get_running_loop().time()
+        )
+
+    @contextmanager
+    def paused(self):
+        """Stop the clock; overlapping pauses count as one."""
+        deadline = self._timeout.when()
+        if deadline is not None:
+            self._remaining = deadline - asyncio.get_running_loop().time()
+            if self._remaining > 0:  # else already overdue: let it fire
+                self._reschedule(None)
+        self._pauses += 1
+        try:
+            yield
+        finally:
+            self._pauses -= 1
+            if not self._pauses:
+                self._start_clock()
+
+
 async def _execute_worker(
     subtask: Subtask,
     context: str = "",
+    approval_manager=None,
+    molly=None,
+    chat_jid: str = "",
+    request_state: RequestApprovalState | None = None,
 ) -> WorkerResult:
     """Execute a single worker for a subtask.
 
     Acquires the worker semaphore, creates a Claude SDK client with the
-    profile-specific tools, runs the query, and returns the result.
+    profile-specific tools, runs the query, and returns the result.  The
+    approval arguments are those of the parent turn (see make_tool_checker).
     """
+    from agent import make_tool_checker
+
     profile_name = subtask.profile
     if profile_name not in WORKER_PROFILES:
         profile_name = "general"
@@ -341,6 +406,29 @@ async def _execute_worker(
     if context:
         worker_prompt += f"\n\nContext from previous steps:\n{context}"
 
+    budget = _ExecutionBudget(timeout)
+    check_tool = make_tool_checker(
+        approval_manager=approval_manager,
+        molly=molly,
+        chat_jid=chat_jid,
+        request_state=request_state,
+        reply_wait=budget.paused,
+    )
+
+    async def can_use_tool(tool_name: str, tool_input: dict, tool_context):
+        approved = False
+        try:
+            result = await check_tool(tool_name, tool_input, tool_context)
+            # Last step before returning, with no await in between: a worker
+            # that is out of time must not start an action, however it was allowed.
+            if isinstance(result, PermissionResultAllow) and budget.spent():
+                result = PermissionResultDeny(message="This worker ran out of time.")
+            approved = isinstance(result, PermissionResultAllow)
+            return result
+        finally:
+            if not approved and request_state is not None:
+                request_state.worker_denied_tools.add(tool_name)
+
     start = time.monotonic()
     sem = _get_semaphore()
 
@@ -356,16 +444,16 @@ async def _execute_worker(
                 allowed_tools=allowed_tools,
                 mcp_servers=mcp_servers,
                 cwd=str(getattr(config, "WORKSPACE", ".")),
-                permission_mode="bypassPermissions",
+                can_use_tool=can_use_tool,
                 max_turns=10,
             )
 
             client = ClaudeSDKClient(options=options)
             await client.connect()
 
-            # Timeout covers both query() and receive_response()
+            # Budget covers both query() and receive_response()
             response_parts: list[str] = []
-            async with asyncio.timeout(timeout):
+            async with budget:
                 await client.query(worker_prompt)
 
                 async for msg in client.receive_response():
@@ -436,6 +524,10 @@ async def _execute_worker(
 async def execute_subtasks(
     triage: TriageResult,
     original_message: str = "",
+    approval_manager=None,
+    molly=None,
+    chat_jid: str = "",
+    request_state: RequestApprovalState | None = None,
 ) -> list[WorkerResult]:
     """Execute all subtasks from a triage result, respecting dependencies.
 
@@ -483,7 +575,14 @@ async def execute_subtasks(
                 if dep_parts:
                     dep_context = "\n".join(dep_parts)
 
-            tasks.append(_execute_worker(st, context=dep_context))
+            tasks.append(_execute_worker(
+                st,
+                context=dep_context,
+                approval_manager=approval_manager,
+                molly=molly,
+                chat_jid=chat_jid,
+                request_state=request_state,
+            ))
 
         batch_results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -578,14 +677,26 @@ def aggregate_results(
 async def run_workers(
     triage: TriageResult,
     original_message: str = "",
+    approval_manager=None,
+    molly=None,
+    chat_jid: str = "",
+    request_state: RequestApprovalState | None = None,
 ) -> str:
     """Execute triage subtasks through workers and return aggregated response.
 
     This is the main entry point called by agent.py when orchestrator is enabled.
+    Without an approval_manager, tool calls that need approval are denied.
     """
     start = time.monotonic()
 
-    results = await execute_subtasks(triage, original_message)
+    results = await execute_subtasks(
+        triage,
+        original_message,
+        approval_manager=approval_manager,
+        molly=molly,
+        chat_jid=chat_jid,
+        request_state=request_state,
+    )
 
     elapsed = (time.monotonic() - start) * 1000
     success_count = sum(1 for r in results if r.success)
